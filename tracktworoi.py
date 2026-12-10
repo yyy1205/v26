@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import csv
 import re
 import json
+import atexit
 
 # Optional imports for ReID (will handle absence gracefully)
 try:
@@ -110,8 +111,9 @@ def apply_blurred_background_fill(frame, roi_mask, feather=51, blur_ksize=101):
     return out
 
 # --------- 配置（按需修改） ---------
-VIDEO_PATH = os.environ.get("TRACK_VIDEO_PATH", r"E:\DJI\9\DJI_20240310135754_0193_D.MP4")
-MODEL_PATH = r"D:\yolo26-tracking\runs\obb\exp_yolo26-3\weights\best.pt"   # YOLO26 OBB 自训练权重(data17数据集)
+# [12D-OBB] 5120x2700 测试视频；自动加载同目录同名 _roi.json。
+VIDEO_PATH = os.environ.get("TRACK_VIDEO_PATH", r"E:\DJI\112_roi.mp4")
+MODEL_PATH = r"D:\yolo26-tracking\runs\obb\exp_yolo26-3\weights\best.pt"  # 非轻量化 YOLO26s-OBB 权重
 # ROI 持久化文件路径（与视频同目录，同文件名 + _roi.json）
 ROI_FILE = os.path.splitext(VIDEO_PATH)[0] + "_roi.json"
 # OSNet AIN ReID 模型路径
@@ -144,6 +146,9 @@ ROI_STRICT_FILTER = False
 # [改进2-frag]  track_buffer 60→120：lost 轨迹保留 4 秒（原 2 秒），给遮挡车辆更多重匹配机会
 # [改进2-frag]  match_thresh 0.5→0.6：对 lost 轨迹重激活更宽容，减少轨迹
 tracker_args = {
+    # [12D-OBB] xywhcs: constrained double-angle KF; xywh: original 8D baseline.
+    # PowerShell: $env:TRACK_OBB_STATE_MODEL='xywh' to run the baseline.
+    'obb_state_model': os.environ.get('TRACK_OBB_STATE_MODEL', 'xywh'),
     'track_high_thresh': 0.7,
     'track_low_thresh': 0.3,
     'new_track_thresh': 0.7,
@@ -781,7 +786,9 @@ yolo_model.to("cuda:0")
 cap = cv2.VideoCapture(VIDEO_PATH)
 frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
 frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-fps = int(cap.get(cv2.CAP_PROP_FPS))
+fps = float(cap.get(cv2.CAP_PROP_FPS))
+if not np.isfinite(fps) or fps <= 0:
+    raise ValueError("视频帧率无效，无法生成可靠的时间戳")
 frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
@@ -796,6 +803,9 @@ csv_writer.writerow([
     "width", "height", "angle_deg", "confidence",
     "pt1_x", "pt1_y", "pt2_x", "pt2_y", "pt3_x", "pt3_y", "pt4_x", "pt4_y",
     "velocity_kmh", "acceleration_m_per_s2",
+    # [12D-OBB] Existing columns retain order. Raw = post-merge detector angle;
+    # continuous = filtered branch updated EVERY frame, before CSV subsampling.
+    "angle_raw_deg", "angle_continuous_deg", "timestamp_s", "state_model",
 ])
 
 track_save_path = os.path.join(OUTPUT_DIR, "track_result.txt")
@@ -926,11 +936,12 @@ else:
 # alpha 越大越平滑（惯性大），越小越跟随当前检测
 display_scale = 0.3
 IOU_NMS_THR = 0.2
-extract_rate = 3  # 每秒一次采样
+extract_rate = 3  # 每3个视频帧保存一次CSV；检测/跟踪仍逐帧执行
 N = 10  # 速度和加速度计算帧间隔
 
 pos_and_id = []
 last_speed_dict = {}
+continuous_angle_history = {}  # [12D-OBB] Also gives the 8D comparison run a continuous CSV column.
 
 # -----------------------
 # ---- ROI selection (only once on the first frame) ----
@@ -978,10 +989,69 @@ processed_frames = 0
 last_time = time.time()
 frame_id = 1
 
+# [TIMING] Both 8D/12D use the same wall-clock timing protocol. Initialization
+# and interactive ROI selection are excluded; first-frame warmup is included.
+timing_path = os.path.join(OUTPUT_DIR, 'timing_per_frame.csv')
+timing_summary_path = os.path.join(OUTPUT_DIR, 'timing_summary.json')
+timing_file = open(timing_path, 'w', newline='', encoding='utf-8')
+timing_writer = csv.writer(timing_file)
+timing_columns = ['frame_id', 'read_ms', 'preprocess_ms', 'detection_ms',
+                  'postprocess_ms', 'tracking_ms', 'output_ms', 'total_ms',
+                  'detections', 'output_tracks']
+timing_writer.writerow(timing_columns)
+timing_file.flush()
+timing_rows = []
+timing_started_at = time.strftime('%Y-%m-%d %H:%M:%S')
+timing_start = time.perf_counter()
+timing_finished = False
+timing_metadata = {
+    'video_path': VIDEO_PATH, 'model_path': MODEL_PATH, 'roi_path': ROI_FILE,
+    'state_model': args.obb_state_model, 'tracker_args': vars(args),
+    'video_fps': fps, 'video_frames': frame_count,
+    'video_size': [frame_width, frame_height], 'started_at': timing_started_at,
+    'protocol': 'Wall time; CUDA synchronized at stage boundaries; includes first-frame warmup; excludes model initialization and ROI interaction. Output includes drawing, display and file writes.',
+}
+
+def timing_sync():
+    if TORCH_AVAILABLE and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+def finish_timing():
+    global timing_finished
+    if timing_finished:
+        return
+    timing_finished = True
+    elapsed = time.perf_counter() - timing_start
+    timing_file.flush()
+    timing_file.close()
+    summary = dict(timing_metadata)
+    summary.update(ended_at=time.strftime('%Y-%m-%d %H:%M:%S'),
+                   processed_frames=len(timing_rows),
+                   completed=len(timing_rows) == frame_count,
+                   processing_wall_seconds=elapsed,
+                   end_to_end_fps=len(timing_rows) / elapsed if elapsed else None)
+    if timing_rows:
+        values = np.asarray(timing_rows, dtype=np.float64)
+        summary['stages'] = {
+            name: {'sum_ms': float(values[:, i].sum()),
+                   'mean_ms': float(values[:, i].mean()),
+                   'p50_ms': float(np.percentile(values[:, i], 50)),
+                   'p95_ms': float(np.percentile(values[:, i], 95))}
+            for i, name in enumerate(timing_columns[1:8])
+        }
+    with open(timing_summary_path, 'w', encoding='utf-8') as handle:
+        json.dump(summary, handle, ensure_ascii=False, indent=2)
+
+atexit.register(finish_timing)  # Preserve partial timing on ordinary exceptions.
+print(f"[TIMING] state_model={args.obb_state_model}; per-frame log: {timing_path}")
+
 while cap.isOpened():
+    timing_sync()
+    frame_started = time.perf_counter()
     success, frame = cap.read()
     if not success:
         break
+    read_done = time.perf_counter()
 
     # frame = apply_clahe(frame)
     # frame = gamma_transform(frame, gamma=1.2)
@@ -1010,6 +1080,8 @@ while cap.isOpened():
             proc_frame_for_sahi = frame.copy()
             proc_frame_for_sahi[mask3 == 0] = 0
 
+    timing_sync()
+    preprocess_done = time.perf_counter()
     # 双尺度切片：960×960 + 1280×1280，合计约50片 < 原640方案72片
     raw_dets = sliced_predict_obb_direct(
         proc_frame_for_sahi, yolo_model, roi_mask,
@@ -1023,15 +1095,22 @@ while cap.isOpened():
         overlap_h=0.3, overlap_w=0.3,
         conf_thr=0.3,
     )
+    timing_sync()
+    detection_done = time.perf_counter()
     # 截断感知NMM(同类别) → NMS(同类别) → 全局跨类别NMS（航拍车辆框不应重合）
     dets = _full_detection_pipeline(raw_dets, nms_iou_thr=IOU_NMS_THR)
 
     speed_dict = {}
     acceleration_dict = {}
 
-    if dets:
-        results_adapter = OBBResultsAdapter(dets)
-        tracked_boxes = tracker.update(results_adapter, img=frame)
+    # [12D-OBB] Advance time even when the whole frame has no detections.
+    results_adapter = OBBResultsAdapter(dets)
+    timing_sync()
+    postprocess_done = time.perf_counter()
+    tracked_boxes = tracker.update(results_adapter, img=frame)
+    timing_sync()
+    tracking_done = time.perf_counter()
+    if len(tracked_boxes):
 
         xywhr_list = [track[:5] for track in tracked_boxes if len(track) >= 9]
         track_ids = [track[5] for track in tracked_boxes if len(track) >= 9]
@@ -1061,6 +1140,14 @@ while cap.isOpened():
             if len(track) < 9:
                 continue
             xc, yc, w, h, angle, track_id, score, cls, idx = track
+            # [12D-OBB] Update before CSV subsampling; predicted 12D angles already
+            # carry a continuous branch, while 8D angles require observation unwrap.
+            if args.obb_state_model == 'xywhcs':
+                continuous_angle = float(angle)
+            else:
+                reference = continuous_angle_history.get(int(track_id), float(angle))
+                continuous_angle = reference + (float(angle) - reference + np.pi / 2) % np.pi - np.pi / 2
+            continuous_angle_history[int(track_id)] = continuous_angle
             cls = int(cls)
             label = CLASS_NAMES[cls] if cls < len(CLASS_NAMES) else str(cls)
             color = get_color(track_id)
@@ -1085,14 +1172,18 @@ while cap.isOpened():
                     float(yc)*convert_ratio,
                     float(w)*convert_ratio,
                     float(h)*convert_ratio,
-                    np.rad2deg(angle),
+                    np.rad2deg((angle + np.pi / 2) % np.pi - np.pi / 2),
                     score,
                     points[0][0], points[0][1],
                     points[1][0], points[1][1],
                     points[2][0], points[2][1],
                     points[3][0], points[3][1],
                     v_kmh if v_kmh is not None else -1,
-                    acceleration_dict.get(track_id, -1)
+                    acceleration_dict.get(track_id, -1),
+                    np.rad2deg(dets[int(idx)]['xywhr'][4]),
+                    np.rad2deg(continuous_angle),
+                    (frame_id - 1) / fps,
+                    args.obb_state_model,
                 ])
 
     # 在画面上显示 ROI（若存在）
@@ -1103,13 +1194,24 @@ while cap.isOpened():
                           (0, 255, 255) if mode == 1 else (0, 0, 255), 2)
 
     display_frame = cv2.resize(display_frame, (int(display_frame.shape[1]*display_scale), int(display_frame.shape[0]*display_scale)))
+    stop_requested = False
     if os.environ.get("TRACK_HEADLESS", "0") != "1":
         cv2.imshow("Tracking (ROI applied)", display_frame)
         key = cv2.waitKey(1) & 0xFF
-        if key == 27:
-            break
+        stop_requested = key == 27
 
     out.write(frame)
+    timing_sync()
+    output_done = time.perf_counter()
+    stage_times = [read_done - frame_started, preprocess_done - read_done,
+                   detection_done - preprocess_done, postprocess_done - detection_done,
+                   tracking_done - postprocess_done, output_done - tracking_done,
+                   output_done - frame_started]
+    timing_ms = [seconds * 1000 for seconds in stage_times]
+    timing_writer.writerow([frame_id, *timing_ms, len(dets), len(tracked_boxes)])
+    timing_rows.append(timing_ms)
+    if (processed_frames + 1) % 10 == 0:
+        timing_file.flush()
     processed_frames += 1
     frame_id += 1
 
@@ -1119,6 +1221,8 @@ while cap.isOpened():
         last_time = current_time
         progress = processed_frames / frame_count * 100
         print(f"已处理: {processed_frames}/{frame_count} 帧 ({progress:.2f}%) - 处理速度: {fps_processing:.2f} FPS")
+    if stop_requested:
+        break
 
 cap.release()
 out.release()
@@ -1126,6 +1230,9 @@ csv_file.close()
 track_file.close()
 cvat_eval_file.close()
 cv2.destroyAllWindows()
+finish_timing()
+print(f"耗时记录: {timing_path}")
+print(f"耗时汇总: {timing_summary_path}")
 print(f"视频处理完成，视频保存在: {output_path}")
 print(f"跟踪数据csv保存在: {csv_save_path}")
 print(f"跟踪结果txt保存在: {track_save_path}")

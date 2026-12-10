@@ -12,6 +12,7 @@ from .byte_tracker import BYTETracker, STrack
 from .utils import matching
 from .utils.gmc import GMC
 from .utils.kalman_filter import KalmanFilterXYWH
+from .utils.kalman_filter_xywhcs import KalmanFilterXYWHCS
 from .utils.reid import build_encoder, smooth_feature
 from .utils.stracks import parse_bboxes
 from .utils.virtual_trajectory import VirtualTrajectoryConfig, build_virtual_trajectory
@@ -188,6 +189,11 @@ class BOTrack(STrack):
         """Predict the mean and covariance for multiple object tracks using a shared Kalman filter."""
         if not stracks:
             return
+        # [12D-OBB] Instance filters keep 8D baseline and 12D tracks isolated.
+        if any(isinstance(st.kalman_filter, KalmanFilterXYWHCS) for st in stracks):
+            for st in stracks:
+                st.predict()
+            return
         multi_mean = np.asarray([st.mean.copy() for st in stracks])
         multi_covariance = np.asarray([st.covariance for st in stracks])
         for i, st in enumerate(stracks):
@@ -220,6 +226,29 @@ class BOTrack(STrack):
         R = H[:2, :2]
         t = H[:2, 2]
 
+        if multi_mean.shape[1] == 12:
+            # [12D-OBB] sparseOptFlow estimates a similarity transform. Rotate q/u
+            # by twice the image rotation; scale sizes, but never their angles.
+            scale = float(np.sqrt(abs(np.linalg.det(R))))
+            if scale < 1e-8 or np.linalg.det(R) <= 0 or not np.allclose(
+                R.T @ R, scale**2 * np.eye(2), atol=1e-5, rtol=1e-3
+            ):
+                LOGGER.warning("12D OBB GMC: non-similarity warp ignored (shear/reflection unsupported)")
+                return
+            phi = float(np.arctan2(R[1, 0], R[0, 0]))
+            c, s = np.cos(2 * phi), np.sin(2 * phi)
+            rotation2 = np.array([[c, -s], [s, c]])
+            jac = np.eye(12)
+            jac[:2, :2] = jac[6:8, 6:8] = R
+            jac[2:4, 2:4] = jac[8:10, 8:10] = scale * np.eye(2)
+            jac[4:6, 4:6] = jac[10:12, 10:12] = rotation2
+            for st in stracks:
+                mean = jac @ st.mean
+                mean[:2] += t
+                st.mean, st.covariance = st.kalman_filter.constrain(mean, jac @ st.covariance @ jac.T)
+                st._sync_angle(reference=st.angle + phi)
+            return
+
         state_dim = multi_mean.shape[1]
         R_full = np.eye(state_dim, dtype=np.float32)
         R_full[:2, :2] = R  # rotate position (x, y)
@@ -243,6 +272,68 @@ class BOTrack(STrack):
         ret = np.asarray(tlwh).copy()
         ret[:2] += ret[2:] / 2
         return ret
+
+
+class BOTrackXYWHCS(BOTrack):
+    """[12D-OBB] OBB-only track. Keep BOTrack unchanged for baseline/other trackers.
+
+    Indices: xywh=0:4, q=4:6, center velocity=6:8, size velocity=8:10,
+    tangent direction velocity=10:12. ``angle`` is a continuous output branch;
+    it is not a scalar KF state. ``observation_angle`` retains the real detector angle.
+    """
+
+    shared_kalman = KalmanFilterXYWHCS()
+
+    def __init__(self, xywh, score, cls, feat=None):
+        if len(xywh) != 6:
+            raise ValueError("xywhcs tracking requires OBB detections (xywha + index)")
+        super().__init__(xywh, score, cls, feat)
+        self.observation_angle = np.float64(self.angle)
+
+    def convert_coords(self, tlwh):
+        return KalmanFilterXYWHCS.encode(np.r_[self.tlwh_to_xywh(tlwh), self.observation_angle])
+
+    def _sync_angle(self, reference=None):
+        if self.mean is None:
+            return
+        reference = float(self.angle if reference is None else reference)
+        principal = 0.5 * np.arctan2(self.mean[5], self.mean[4])
+        self.angle = np.float64(reference + (principal - reference + np.pi / 2) % np.pi - np.pi / 2)
+
+    def activate(self, kalman_filter, frame_id):
+        if not isinstance(kalman_filter, KalmanFilterXYWHCS):
+            raise ValueError("BOTrackXYWHCS requires KalmanFilterXYWHCS")
+        super().activate(kalman_filter, frame_id)
+        self._sync_angle()
+
+    def predict(self):
+        mean, cov = self.mean.copy(), self.covariance.copy()
+        if self.state != TrackState.Tracked:
+            # Preserve vx/vy and tangent direction rate during missed detections.
+            mean[8:10] = 0
+        self.mean, self.covariance = self.kalman_filter.predict(mean, cov)
+        self._sync_angle()
+
+    def _correct(self, new_track, frame_id, reactivate=False, new_id=False):
+        if new_track.curr_feat is not None:
+            self.update_features(new_track.curr_feat)
+        z = KalmanFilterXYWHCS.encode(np.r_[new_track.xywh, new_track.observation_angle])
+        self.mean, self.covariance = self.kalman_filter.update(self.mean, self.covariance, z)
+        self.observation_angle = np.float64(new_track.observation_angle)
+        self._sync_angle()
+        self.frame_id = frame_id
+        self.tracklet_len = 0 if reactivate else self.tracklet_len + 1
+        self.state, self.is_activated = TrackState.Tracked, True
+        if new_id:
+            self.track_id = self.next_id()
+        self.score, self.cls, self.idx = new_track.score, new_track.cls, new_track.idx
+        self._cache_last_observed()
+
+    def update(self, new_track, frame_id):
+        self._correct(new_track, frame_id)
+
+    def re_activate(self, new_track, frame_id, new_id=False):
+        self._correct(new_track, frame_id, reactivate=True, new_id=new_id)
 
 
 class BOTSORT(BYTETracker):
@@ -288,7 +379,12 @@ class BOTSORT(BYTETracker):
         self.frame_shape: tuple[int, int] | None = None  # (h, w) of the most recent frame, for edge-exit checks
 
     def get_kalmanfilter(self) -> KalmanFilterXYWH:
-        """Return an instance of KalmanFilterXYWH for predicting and updating object states."""
+        """[12D-OBB] Explicit opt-in; other BOTSORT callers keep the 8D baseline."""
+        model = getattr(self.args, "obb_state_model", "xywh")
+        if model == "xywhcs":
+            return KalmanFilterXYWHCS()
+        if model != "xywh":
+            raise ValueError(f"Unknown obb_state_model: {model}")
         return KalmanFilterXYWH()
 
     def _pre_first_associate(self, strack_pool, unconfirmed, img, results_high) -> None:
@@ -323,9 +419,9 @@ class BOTSORT(BYTETracker):
     def _maybe_inject_virtual_trajectory(self, track: BOTrack, det: BOTrack) -> None:
         """Rewind `track` to its last real observation and replay virtual predict+update through the gap.
 
-        The Kalman state here is plain `(x,y,w,h,vx,vy,vw,vh)` (no angle dimension), so only the
-        4-dim xywh position/size is bridged with LI+GPR; angle is not part of the KF state in this
-        configuration and is simply carried over directly from the real detection at re_activate().
+        The 8D baseline replays xywh only. [12D-OBB] additionally replays short-arc
+        direction observations encoded on the double-angle circle. This happens
+        AFTER association and is not an online recovery or CSV gap-fill algorithm.
         """
         cfg = VirtualTrajectoryConfig
         t1 = track.last_observed_frame
@@ -336,13 +432,21 @@ class BOTSORT(BYTETracker):
         if len(lost_frame_indices) < cfg.MIN_LOST_FRAMES_FOR_VIRTUAL:
             return
 
+        is_12d = isinstance(track.kalman_filter, KalmanFilterXYWHCS)
         z_t1 = track.last_observed_mean[:4]
         z_t2 = track.tlwh_to_xywh(det.tlwh)
-        vx, vy = track.last_observed_mean[4], track.last_observed_mean[5]
+        velocity_offset = len(track.last_observed_mean) // 2
+        vx, vy = track.last_observed_mean[velocity_offset:velocity_offset + 2]
+        if is_12d:
+            # [12D-OBB] Short-arc direction replay avoids interpolating q through
+            # the origin. Angles are re-encoded; no heading-based branch is needed.
+            old = track.last_observed_mean
+            z_t1 = np.r_[z_t1, 0.5 * np.arctan2(old[5], old[4])]
+            z_t2 = np.r_[z_t2, det.observation_angle]
 
         virtual_obs = build_virtual_trajectory(
-            z_t1=z_t1,
-            z_t2=z_t2,
+            z_t1=z_t1[:4],
+            z_t2=z_t2[:4],
             t1=t1,
             t2=t2,
             lost_frame_indices=lost_frame_indices,
@@ -353,12 +457,22 @@ class BOTSORT(BYTETracker):
             vy=vy,
             motion_static_threshold=cfg.MOTION_STATIC_THRESHOLD,
         )
+        if is_12d:
+            delta = (z_t2[4] - z_t1[4] + np.pi / 2) % np.pi - np.pi / 2
+            fractions = (np.asarray(lost_frame_indices) - t1) / (t2 - t1)
+            virtual_obs = np.column_stack((virtual_obs, z_t1[4] + fractions * delta))
 
         track.mean = track.last_observed_mean.copy()
         track.covariance = track.last_observed_covariance.copy()
+        if is_12d:
+            track._sync_angle()
         for obs in virtual_obs:
             track.predict()  # frozen vw/vh, same as any other Lost-state predict step
+            if is_12d:
+                obs = KalmanFilterXYWHCS.encode(obs)
             track.mean, track.covariance = track.kalman_filter.update(track.mean, track.covariance, obs)
+            if is_12d:
+                track._sync_angle()
         track.predict()  # advance to t2; re_activate()'s update() assumes an already-predicted mean
 
     def _is_exiting_frame(self, track: BOTrack) -> bool:
@@ -387,7 +501,8 @@ class BOTSORT(BYTETracker):
             outward = (0.0, -1.0)
         else:
             outward = (0.0, 1.0)
-        vx, vy = track.last_observed_mean[4], track.last_observed_mean[5]
+        velocity_offset = len(track.last_observed_mean) // 2
+        vx, vy = track.last_observed_mean[velocity_offset:velocity_offset + 2]
         return (vx * outward[0] + vy * outward[1]) > cfg.EDGE_EXIT_MIN_SPEED
 
     @staticmethod
@@ -528,10 +643,11 @@ class BOTSORT(BYTETracker):
         if len(results) == 0:
             return []
         bboxes = parse_bboxes(results)
+        track_type = BOTrackXYWHCS if isinstance(self.kalman_filter, KalmanFilterXYWHCS) else BOTrack
         if self.args.with_reid and self.encoder is not None and img is not None:
             features_keep = self.encoder(img, bboxes)
-            return [BOTrack(xywh, s, c, f) for (xywh, s, c, f) in zip(bboxes, results.conf, results.cls, features_keep)]
-        return [BOTrack(xywh, s, c) for (xywh, s, c) in zip(bboxes, results.conf, results.cls)]
+            return [track_type(xywh, s, c, f) for (xywh, s, c, f) in zip(bboxes, results.conf, results.cls, features_keep)]
+        return [track_type(xywh, s, c) for (xywh, s, c) in zip(bboxes, results.conf, results.cls)]
 
     def get_dists(self, tracks: list[BOTrack], detections: list[BOTrack]) -> np.ndarray:
         """Calculate distances between tracks and detections using IoU only.

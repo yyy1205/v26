@@ -1,0 +1,68 @@
+{
+  "video": "E:\\DJI\\112_roi.mp4",
+  "model": "D:\\yolo26-tracking\\runs\\obb\\exp_yolo26-3\\weights\\best.pt",
+  "output": "outputs/mixed_slices_112_frag20",
+  "overlap": 0.25,
+  "inference": {
+    "input_size": 640,
+    "confidence": 0.3,
+    "iou": 0.7,
+    "max_det": 2000,
+    "max_frame_detections": 0,
+    "batch_size": 8,
+    "device": "0",
+    "half": false
+  },
+  "sampling": {
+    "blocks": 12,
+    "validation_block_fraction": 0.3333333333,
+    "calibration_frames": 40,
+    "validation_frames": 20,
+    "seed": 42
+  },
+  "quality": {
+    "match_iou": 0.5,
+    "retention": 0.99,
+    "qualified_retention": 0.99,
+    "per_frame_qualified_retention": 0.95,
+    "quality_iou": 0.7,
+    "center_error_px": 5.0,
+    "note": "Initial experimental values, NOT validated optimal. 5px center threshold is provisional."
+  },
+  "search": {
+    "snap_px": 80,
+    "context_px": 32,
+    "max_candidates": 12,
+    "max_additions_per_size": 8,
+    "max_evaluations": 64,
+    "max_evaluations_per_size": 32,
+    "max_seconds": 7200,
+    "minimum_net_gain": 1
+  },
+  "benchmark": {
+    "warmup_batches": 3,
+    "repeats": 2
+  },
+  "fusion": {
+    "CLASS_MEDIAN_LONG": {
+      "0": 72.5,
+      "1": 90.6,
+      "2": 192.0
+    },
+    "EDGE_MARGIN": 3,
+    "EDGE_CONF_PENALTY": 0.15,
+    "SIZE_RATIO_THR": 0.7,
+    "REJECT_CONF_THR_INTERNAL": 0.6,
+    "REJECT_CONF_THR_BORDER": 0.4,
+    "STITCH_IOS_MAX": 0.5,
+    "STITCH_ANGLE_TOL_DEG": 15,
+    "STITCH_PERP_OVERLAP_MIN": 0.6,
+    "STITCH_GAP_TOL_PX": 30,
+    "STITCH_SIZE_RATIO_LO": 0.7,
+    "STITCH_SIZE_RATIO_HI": 1.4,
+    "GLOBAL_NMS_IOS_THR": 0.5,
+    "NMM_IOS_THR": 0.5,
+    "nms_iou": 0.2,
+    "minimum_side_px": 20
+  }
+}

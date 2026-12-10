@@ -75,6 +75,7 @@ from ultralytics.nn.modules import (
     v10Detect,
 )
 from ultralytics.nn.extra.MoblieNetV4 import MobileNetV4Backbone
+from ultralytics.nn.extra.gsconv import GSConv  # Experiment A: neck downsampling only
 from ultralytics.utils import (
     DEFAULT_CFG_DICT,
     LOGGER,
@@ -1878,6 +1879,7 @@ def parse_model(d, ch, verbose=True):
     layers, save, c2 = [], [], ch[-1]  # layers, savelist, ch out
     base_modules = frozenset(
         {
+            GSConv,
             Classify,
             Conv,
             ConvTranspose,

@@ -49,7 +49,7 @@
     "minimum_side_px": 20
   },
   "roi": {
-    "path": "E:\\DJI\\sgybw\\video2\\DJI_20250302041036_0037_D_roi.json",
+    "path": "D:\\yolo26-tracking\\configs\\DJI_20250302041036_0037_D_roi_image_edge.json",
     "mode": "filter_only",
     "feather": 51,
     "blur_kernel": 101

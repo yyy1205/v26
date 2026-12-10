@@ -1,0 +1,116 @@
+{
+  "video": "E:\\DJI\\9\\DJI_20240310135754_0193_D.MP4",
+  "model": "D:\\yolo26-tracking\\runs\\obb\\prune_slimneck_200_20\\finetune\\weights\\best.pt",
+  "output": "outputs\\scene2_0193_readiness\\experiment",
+  "inference": {
+    "input_size": 640,
+    "confidence": 0.3,
+    "iou": 0.7,
+    "max_det": 2000,
+    "max_frame_detections": 0,
+    "batch_size": 8,
+    "device": "0",
+    "half": false
+  },
+  "sampling": {
+    "blocks": 12,
+    "validation_block_fraction": 0.3333333333,
+    "calibration_frames": 20,
+    "validation_frames": 10,
+    "seed": 42,
+    "start_seconds": 0,
+    "end_seconds": null,
+    "guard_frames": 15
+  },
+  "benchmark": {
+    "warmup_batches": 3,
+    "repeats": 2
+  },
+  "fusion": {
+    "CLASS_MEDIAN_LONG": {
+      "0": 72.5,
+      "1": 90.6,
+      "2": 192.0
+    },
+    "EDGE_MARGIN": 3,
+    "EDGE_CONF_PENALTY": 0.15,
+    "SIZE_RATIO_THR": 0.7,
+    "REJECT_CONF_THR_INTERNAL": 0.6,
+    "REJECT_CONF_THR_BORDER": 0.4,
+    "STITCH_IOS_MAX": 0.5,
+    "STITCH_ANGLE_TOL_DEG": 15,
+    "STITCH_PERP_OVERLAP_MIN": 0.6,
+    "STITCH_GAP_TOL_PX": 30,
+    "STITCH_SIZE_RATIO_LO": 0.7,
+    "STITCH_SIZE_RATIO_HI": 1.4,
+    "GLOBAL_NMS_IOS_THR": 0.5,
+    "NMM_IOS_THR": 0.5,
+    "nms_iou": 0.2,
+    "minimum_side_px": 20
+  },
+  "roi": {
+    "path": "D:\\yolo26-tracking\\configs\\scene2_0193_roi_user_v2.json",
+    "mode": "filter_only",
+    "feather": 51,
+    "blur_kernel": 101
+  },
+  "reference": {
+    "size": 640,
+    "overlap_ratio": 0.25
+  },
+  "candidates": {
+    "overlap_mode": "ratios",
+    "overlap_ratios": [
+      0.15,
+      0.2,
+      0.25
+    ],
+    "minimum_overlap_px": 1,
+    "geometry": {
+      "quantiles": [
+        0.9,
+        0.95,
+        0.99,
+        1.0
+      ],
+      "context_ratio": 0.1,
+      "alignment_px": 8
+    },
+    "sizes": [
+      640,
+      800,
+      960,
+      1120,
+      1280,
+      1440,
+      1600,
+      1760
+    ],
+    "overlap_pixels": []
+  },
+  "dual_scale_baseline": [
+    {
+      "size": 960,
+      "overlap_px": 240
+    },
+    {
+      "size": 1280,
+      "overlap_px": 320
+    }
+  ],
+  "constraints": {
+    "match_iou": 0.8,
+    "match_iou_strict": true,
+    "min_reference_recovery": 0.99,
+    "min_iou_median": 0.8,
+    "min_iou_p10": 0.8,
+    "min_reference_instances": 50,
+    "min_local_reference_instances": 20,
+    "note": "Require same-class one-to-one rotated IoU > 0.8 for every counted recovery. Positive overlap inferred only from calibration reference OBB geometry; no center-distance gate."
+  },
+  "spatial_grid": [
+    3,
+    2
+  ],
+  "exit_annotations": "D:\\yolo26-tracking\\configs\\scene2_0193_portals_user_v2.json"
+}
